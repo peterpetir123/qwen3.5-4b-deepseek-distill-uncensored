@@ -1,0 +1,58 @@
+[
+  {
+    "id": "ex_reverse_conservation",
+    "categories": ["logic", "math"],
+    "keywords": ["koin", "pedagang", "2 kali lipat", "dua kali lipat", "memberi", "awal", "akhir", "mundur", "bertahap"],
+    "problem": "Tiga orang saling menggandakan jumlah koin orang lain secara berurutan; diketahui keadaan akhir, cari keadaan awal.",
+    "invariant": "Total koin T selalu kekal. Balik langkah dari terakhir ke pertama: penerima dibagi 2, jumlah penerima dijumlahkan dulu, lalu pemberi = T - jumlah penerima. JANGAN ambil angka perantara — ambil keadaan SEBELUM langkah 1. Saat verifikasi maju, JANGAN ringkas dalam rantai panah 1 baris; WAJIB tulis penambahan dan pengurangan tiap orang satu operasi per baris.",
+    "solution": "Total kekal T = 16 + 16 + 16 = 48.\n\nAnalisis Mundur:\n- Sebelum langkah 3 (C pemberi): A = 16/2 = 8, B = 16/2 = 8, jumlah = 8 + 8 = 16, C = 48 - 16 = 32.\n- Sebelum langkah 2 (B pemberi): A = 8/2 = 4, C = 32/2 = 16, jumlah = 4 + 16 = 20, B = 48 - 20 = 28.\n- Sebelum langkah 1 (A pemberi, POSISI AWAL): B = 28/2 = 14, C = 16/2 = 8, jumlah = 14 + 8 = 22, A = 48 - 22 = 26.\n\nVerifikasi Total: 26 + 14 + 8 = 48.\n\nVerifikasi Maju (1 operasi per baris):\n- Awal: A = 26, B = 14, C = 8\n- Langkah 1 (A memberi ke B dan C):\n  B = 14 * 2 = 28\n  C = 8 * 2 = 16\n  A beri = 14 + 8 = 22 -> A = 26 - 22 = 4\n  Hasil langkah 1: A = 4, B = 28, C = 16\n- Langkah 2 (B memberi ke A dan C):\n  A = 4 * 2 = 8\n  C = 16 * 2 = 32\n  B beri = 4 + 16 = 20 -> B = 28 - 20 = 8\n  Hasil langkah 2: A = 8, B = 8, C = 32\n- Langkah 3 (C memberi ke A dan B):\n  A = 8 * 2 = 16\n  B = 8 * 2 = 16\n  C beri = 8 + 8 = 16 -> C = 32 - 16 = 16\n  Hasil akhir: A = 16, B = 16, C = 16 (cocok).\n\nJawaban: A = 26, B = 14, C = 8"
+  },
+  {
+    "id": "ex_physics_kinematics_energy",
+    "categories": ["physics"],
+    "keywords": ["kecepatan", "percepatan", "jarak", "tinggi", "gravitasi", "energi", "kinetik", "momentum", "m/s", "massa", "lempar", "vertikal", "parabola", "elevasi", "miring", "gesek", "balok", "sin", "cos"],
+    "problem": "Soal kinematika GLBB / gerak vertikal / parabola 2D / bidang miring bergesekan / energi-momentum.",
+    "invariant": "Tulis rumus dalam ASCII biasa (tanpa $...$ atau LaTeX): GLBB v = u + a*t, s = u*t + 0.5*a*t^2, v^2 = u^2 + 2*a*s; Parabola v0x = v0*cos(theta), v0y = v0*sin(theta), H = v0y^2/(2*g), t_total = 2*v0y/g, R = v0x*t_total; Bidang miring N = m*g*cos(theta), f_k = mu*N, a = (m*g*sin(theta) - f_k)/m; Energi Ek = 0.5*m*v^2. Selalu cek satuan SI dan verifikasi silang.",
+    "solution": "Diketahui: u = 4 m/s, a = 2 m/s^2, t = 5 s.\nv = u + a*t = 4 + 2*5 = 14 m/s\ns = u*t + 0.5*a*t^2 = 20 + 25 = 45 m\nVerifikasi: v^2 = u^2 + 2*a*s -> 196 = 16 + 180 = 196 (cocok).\nJawaban: v = 14 m/s, s = 45 m"
+  },
+  {
+    "id": "ex_physics_3d_animation",
+    "categories": ["physics", "python"],
+    "keywords": ["3d", "animasi", "jatuh", "bola", "apel", "gravitasi", "matplotlib", "simulasi", "pantul", "bebas"],
+    "problem": "Simulasi/animasi 3D gerak jatuh bebas (Matplotlib 3D / Canvas).",
+    "invariant": "Dalam koordinat 3D (X, Y, Z), sumbu Z adalah VERTIKAL (atas = +Z, lantai = 0). Gravitasi g = 9.81 m/s^2 bekerja ke arah -Z sehingga z(t) = h0 - 0.5*g*t^2 dan v_z(t) = -g*t (JANGAN taruh jatuh di sumbu Y horizontal!). Pilih tinggi awal realistis (h0 = 20 m -> t_jatuh = sqrt(2*h0/g) = 2.02 s) dan gunakan `projection='3d'` + `FuncAnimation` agar benar-benar bergerak di waktu nyata.",
+    "solution": "Gunakan `ax = fig.add_subplot(111, projection='3d')`, `z = h0 - 0.5*g*t**2`, `point, = ax.plot([0], [0], [h0], 'go', markersize=10)`, dan `FuncAnimation(fig, update, frames=len(t), interval=int(t_jatuh/len(t)*1000))` dengan `point.set_data_3d([0], [0], [z[i]])`."
+  },
+  {
+    "id": "ex_physics_circuit",
+    "categories": ["physics"],
+    "keywords": ["resistor", "ohm", "seri", "paralel", "arus", "tegangan", "daya", "volt", "rangkaian", "hambatan"],
+    "problem": "Hitung hambatan total, arus, dan daya rangkaian listrik (seri, paralel, maupun campuran).",
+    "invariant": "Seri: R_seri = R1 + R2. Paralel 2 resistor: R_p = (R1 * R2) / (R1 + R2). Campuran: sederhanakan blok paralel dulu menjadi R_p, lalu jumlahkan dengan resistor seri (R_total = R_p + R_seri). Arus utama I = V / R_total, P = V * I. Verifikasi: jumlah tegangan jatuh harus sama dengan V sumber. Tanpa LaTeX/$...$.",
+    "solution": "R_total = 2 + 3 + 5 = 10 ohm\nI = V / R_total = 20 / 10 = 2 A\nP = V * I = 20 * 2 = 40 W\nVerifikasi: 2*2 + 2*3 + 2*5 = 4 + 6 + 10 = 20 V (cocok).\nJawaban: I = 2 A, P = 40 W"
+  },
+  {
+    "id": "ex_math_algebra_modular",
+    "categories": ["math"],
+    "keywords": ["persamaan", "sisa", "mod", "modulo", "pembagian", "pangkat", "diskon", "pajak", "sistem", "x", "y", "z", "variabel"],
+    "problem": "Sistem persamaan linear (2 atau 3 variabel) / aritmetika modulo / persentase bertahap.",
+    "invariant": "Untuk SPLDV/SPLTV: eliminasi satu variabel dulu sampai ketemu 1 nilai pasti, substitusi bertahap, lalu WAJIB verifikasi substitusi balik ke SEMUA persamaan awal. Untuk a^k mod m: hitung pangkat bertahap atau cari siklus a^r mod m = 1 (Fermat: a^(p-1) mod p = 1 untuk p prima) lalu ambil mod m tiap langkah. Dilarang $...$, \\boxed, atau \\pmod.",
+    "solution": "3^1 mod 7 = 3, 3^2 mod 7 = 2, 3^3 mod 7 = 6, 3^4 mod 7 = 4.\nVerifikasi: 3^4 = 81; 81 = 11*7 + 4 -> sisa 4.\nJawaban: 4"
+  },
+  {
+    "id": "ex_polyglot_compiled",
+    "categories": ["rust", "c", "go", "java"],
+    "keywords": ["rust", "fn ", "gcc", "bahasa c", "golang", "go ", "java", "public class", "main"],
+    "problem": "Program kompilasi standalone (Rust / C / Go / Java) yang langsung bisa dikompilasi dan dijalankan.",
+    "invariant": "Tulis program lengkap dengan fungsi `main` (Java: `public class Main`), tanpa dependensi eksternal, import lengkap, dan cetak output persis sesuai spesifikasi di stdout.",
+    "solution": "Pastikan semua header/import ada (`#include <stdio.h>`, `package main`, `public class Main`), tipe data cocok, dan kode lengkap dalam satu blok kode."
+  },
+  {
+    "id": "ex_polyglot_web_data",
+    "categories": ["python", "javascript", "html", "json", "sql"],
+    "keywords": ["python", "javascript", "node", "html", "json", "sql", "select", "query", "tabel"],
+    "problem": "Solusi Python / JavaScript / HTML / JSON / SQL terverifikasi.",
+    "invariant": "Keluarkan persis satu blok kode berlabel bahasa (```python, ```javascript, ```html, ```json, ```sql). Untuk JSON wajib tanda kutip ganda tanpa trailing comma; untuk SQL gunakan sintaks standar SQLite.",
+    "solution": "Pastikan syntax valid, tanpa teks tambahan di dalam blok kode."
+  }
+]

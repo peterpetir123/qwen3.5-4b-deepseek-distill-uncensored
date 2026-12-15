@@ -1,0 +1,237 @@
+{
+ "read_file": {
+  "type": "function",
+  "function": {
+   "name": "read_file",
+   "description": "Read a UTF-8 text file inside the workspace.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "string",
+      "minLength": 1
+     }
+    }
+   }
+  }
+ },
+ "list_dir": {
+  "type": "function",
+  "function": {
+   "name": "list_dir",
+   "description": "List files and subdirectories in a workspace directory.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "path": {
+      "type": "string",
+      "minLength": 1
+     }
+    }
+   }
+  }
+ },
+ "grep": {
+  "type": "function",
+  "function": {
+   "name": "grep",
+   "description": "Search regex pattern in files under a workspace directory.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "pattern"
+    ],
+    "properties": {
+     "pattern": {
+      "type": "string",
+      "minLength": 1
+     },
+     "dir": {
+      "type": "string",
+      "minLength": 1
+     }
+    }
+   }
+  }
+ },
+ "write_file": {
+  "type": "function",
+  "function": {
+   "name": "write_file",
+   "description": "Write UTF-8 text to a file inside the workspace.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path",
+     "content"
+    ],
+    "properties": {
+     "path": {
+      "type": "string",
+      "minLength": 1
+     },
+     "content": {
+      "type": "string"
+     }
+    }
+   }
+  }
+ },
+ "edit_file": {
+  "type": "function",
+  "function": {
+   "name": "edit_file",
+   "description": "Replace exact target text in a UTF-8 file inside the workspace.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path",
+     "target",
+     "replacement"
+    ],
+    "properties": {
+     "path": {
+      "type": "string",
+      "minLength": 1
+     },
+     "target": {
+      "type": "string",
+      "minLength": 1
+     },
+     "replacement": {
+      "type": "string"
+     }
+    }
+   }
+  }
+ },
+ "bash": {
+  "type": "function",
+  "function": {
+   "name": "bash",
+   "description": "Run a shell command inside an isolated no-network sandbox rooted at the workspace.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "command"
+    ],
+    "properties": {
+     "command": {
+      "type": "string",
+      "minLength": 1
+     },
+     "cwd": {
+      "type": "string",
+      "minLength": 1
+     }
+    }
+   }
+  }
+ },
+ "switch_mode": {
+  "type": "function",
+  "function": {
+   "name": "switch_mode",
+   "description": "Switch to another agent mode (e.g. plan, build, orkes, orchestrator, or a custom mode).",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "mode"
+    ],
+    "properties": {
+     "mode": {
+      "type": "string",
+      "minLength": 1
+     },
+     "reason": {
+      "type": "string"
+     }
+    }
+   }
+  }
+ },
+ "create_mode": {
+  "type": "function",
+  "function": {
+   "name": "create_mode",
+   "description": "Create a new agent mode by specifying its name and purpose description.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "name",
+     "description"
+    ],
+    "properties": {
+     "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+     },
+     "description": {
+      "type": "string",
+      "minLength": 1
+     },
+     "read_only": {
+      "type": "boolean"
+     },
+     "tools": {
+      "type": "array",
+      "items": {
+       "type": "string",
+       "minLength": 1
+      }
+     },
+     "system_prompt": {
+      "type": "string"
+     },
+     "activate": {
+      "type": "boolean"
+     }
+    }
+   }
+  }
+ },
+ "call_subagent": {
+  "type": "function",
+  "function": {
+   "name": "call_subagent",
+   "description": "Delegate an isolated sub-task to a bounded child agent.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "task"
+    ],
+    "properties": {
+     "task": {
+      "type": "string",
+      "minLength": 1
+     },
+     "mode": {
+      "type": "string",
+      "minLength": 1
+     },
+     "role": {
+      "type": "string",
+      "minLength": 1
+     },
+     "max_steps": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32
+     }
+    }
+   }
+  }
+ }
+}

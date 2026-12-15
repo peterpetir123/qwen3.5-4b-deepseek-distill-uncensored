@@ -1,0 +1,36 @@
+{
+  "api": {
+    "base_url": "https://inference.freepi.ai/v1",
+    "model": "deepseek-v4.1-flash",
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "max_tokens": 2048,
+    "timeout_sec": 180,
+    "max_retries": 5,
+    "concurrency": 4
+  },
+  "teacher": {
+    "reasoning_tag": "think"
+  },
+  "volume": {
+    "coding": 1000,
+    "math": 800,
+    "agent": 700,
+    "language": 500
+  },
+  "paths": {
+    "teacher_raw": "data/teacher_raw.jsonl",
+    "teacher_clean": "data/teacher_clean.jsonl",
+    "distill_train": "data/distill_train.jsonl",
+    "distill_val": "data/distill_val.jsonl",
+    "gold_train": "/home/hengkerprotzy/.gemini/antigravity/scratch/qwen4b-finetune/data/qwen4b_agent_gold_train.jsonl",
+    "gold_val": "/home/hengkerprotzy/.gemini/antigravity/scratch/qwen4b-finetune/data/qwen4b_agent_gold_val.jsonl"
+  },
+  "dataset": {
+    "gold_upsample": 5,
+    "val_ratio": 0.05,
+    "use_public_mix": false,
+    "public_math_samples": 400,
+    "public_code_samples": 400
+  }
+}
