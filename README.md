@@ -1,6 +1,8 @@
-# Qwen3.5-4B DeepSeek-Distill Uncensored (`Q4_K_M` · 100% CPU-Only)
+# Qwen3.5-4B DeepSeek-Distill (`Q4_K_M` · 100% CPU-Only)
 
 **Proof of Concept (PoC) Distilasi Pengetahuan `DeepSeek v4.1 Flash → Qwen3.5-4B`** yang dikemas ke **`Q4_K_M` (`2.61 GiB` dengan `imatrix`)** agar tetap berjalan **100% CPU-only (0 GPU)** di laptop **RAM 8 GB** — dilengkapi harness agent CLI Rust **`rusdi`** dengan **Native Tool Calling** (`read_file`, `list_dir`, `run_python`, `web_search`, `fetch_url`) dan **Anti-Loop Berlapis**.
+
+> **Catatan transparan:** Model ini melatih base **`Qwen/Qwen3.5-4B` standar** (bukan model *abliterated / true uncensored*). Jika kamu mencari versi **Uncensored**, gunakan rilis sebelumnya berbasis `HauhauCS-Aggressive` di [qwen3.5-4b-local-agent](https://github.com/peterpetir123/qwen3.5-4b-local-agent).
 
 - **Model GGUF (Hugging Face)**: [PeterPetir/Qwen3.5-4B-DeepSeek-Distill-Uncensored-Q4KM-GGUF](https://huggingface.co/PeterPetir/Qwen3.5-4B-DeepSeek-Distill-Uncensored-Q4KM-GGUF)
 - **Proyek `Qwen3.5-4B` Sebelumnya (Baseline)**: [peterpetir123/qwen3.5-4b-local-agent](https://github.com/peterpetir123/qwen3.5-4b-local-agent)
