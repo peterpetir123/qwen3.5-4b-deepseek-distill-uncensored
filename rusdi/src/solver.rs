@@ -283,6 +283,21 @@ pub fn chat_complete(
     chat_complete_with_tools(agent, cfg, messages, temperature, enable_thinking, None, None)
 }
 
+fn format_http_err(api_url: &str, err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            let brief: String = body.trim().chars().take(280).collect();
+            if brief.is_empty() {
+                format!("HTTP {code} dari {api_url}")
+            } else {
+                format!("HTTP {code} dari {api_url}: {brief}")
+            }
+        }
+        other => format!("HTTP request to {api_url} failed: {other}"),
+    }
+}
+
 pub fn chat_complete_with_tools(
     agent: &ureq::Agent,
     cfg: &SolverConfig,
@@ -324,7 +339,7 @@ pub fn chat_complete_with_tools(
     let t0 = Instant::now();
     let resp = req
         .send_string(&payload)
-        .map_err(|e| format!("HTTP request to {} failed: {e}", cfg.api_url))?;
+        .map_err(|e| format_http_err(&cfg.api_url, e))?;
     let data: ChatResponse = serde_json::from_reader(resp.into_reader())
         .map_err(|e| format!("Invalid JSON response from LLM endpoint: {e}"))?;
     let dt = t0.elapsed().as_secs_f64();
@@ -361,6 +376,189 @@ pub fn chat_complete_with_tools(
         elapsed_s: dt,
         tokens,
         tps,
+        finish_reason,
+        tool_calls,
+    })
+}
+
+/// Streaming variant of `chat_complete_with_tools` using OpenAI SSE (`stream: true`).
+/// Calls `on_delta(chunk)` immediately as each content token arrives.
+pub fn chat_complete_with_tools_stream<F>(
+    agent: &ureq::Agent,
+    cfg: &SolverConfig,
+    messages: &[Message],
+    temperature: f64,
+    enable_thinking: bool,
+    tools: Option<&serde_json::Value>,
+    tool_choice: Option<&serde_json::Value>,
+    mut on_delta: F,
+) -> Result<CompletionOut, String>
+where
+    F: FnMut(&str),
+{
+    use std::io::{BufRead, BufReader};
+
+    let mut body = serde_json::json!({
+        "model": cfg.model,
+        "messages": messages,
+        "temperature": temperature,
+        "top_p": 0.9,
+        "top_k": 20,
+        "repeat_penalty": 1.05,
+        "max_tokens": cfg.max_tokens,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    if let Some(t) = tools {
+        body["tools"] = t.clone();
+    }
+    if let Some(tc) = tool_choice {
+        body["tool_choice"] = tc.clone();
+    }
+    if !enable_thinking {
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+    }
+
+    let mut req = agent
+        .post(&cfg.api_url)
+        .set("Content-Type", "application/json");
+    if let Some(key) = &cfg.api_key {
+        if !key.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {key}"));
+        }
+    }
+
+    let payload = serde_json::to_string(&body).map_err(|e| format!("JSON serialize error: {e}"))?;
+    let t0 = Instant::now();
+    let resp = req
+        .send_string(&payload)
+        .map_err(|e| format_http_err(&cfg.api_url, e))?;
+
+    let mut reader = BufReader::new(resp.into_reader());
+    let mut line = String::new();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut finish_reason = String::new();
+    let mut tool_calls_acc: Vec<ToolCall> = Vec::new();
+    let mut tokens: u64 = 0;
+    let mut tps: Option<f64> = None;
+    let mut streamed_chunks: u64 = 0;
+
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("Stream read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        let Some(data_str) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let data_str = data_str.trim();
+        if data_str.is_empty() {
+            continue;
+        }
+        if data_str == "[DONE]" {
+            break;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(data_str) else {
+            continue;
+        };
+
+        if let Some(t) = val.get("timings") {
+            if let Some(pn) = t.get("predicted_n").and_then(|v| v.as_u64()) {
+                tokens = pn;
+            }
+            if let Some(ps) = t.get("predicted_per_second").and_then(|v| v.as_f64()) {
+                tps = Some(ps);
+            }
+        }
+        if let Some(u) = val.get("usage") {
+            if tokens == 0 {
+                if let Some(ct) = u.get("completion_tokens").and_then(|v| v.as_u64()) {
+                    tokens = ct;
+                }
+            }
+        }
+
+        if let Some(choice) = val.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) {
+            if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                if !fr.is_empty() {
+                    finish_reason = fr.to_string();
+                }
+            }
+            if let Some(delta) = choice.get("delta") {
+                if let Some(rc) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
+                    if !rc.is_empty() {
+                        reasoning.push_str(rc);
+                        streamed_chunks += 1;
+                    }
+                }
+                if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
+                    if !c.is_empty() {
+                        content.push_str(c);
+                        streamed_chunks += 1;
+                        on_delta(c);
+                    }
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        while tool_calls_acc.len() <= idx {
+                            tool_calls_acc.push(ToolCall {
+                                id: String::new(),
+                                kind: "function".to_string(),
+                                function: ToolFunctionCall {
+                                    name: String::new(),
+                                    arguments: String::new(),
+                                },
+                            });
+                        }
+                        let slot = &mut tool_calls_acc[idx];
+                        if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                            if !id.is_empty() {
+                                slot.id = id.to_string();
+                            }
+                        }
+                        if let Some(ct) = tc.get("type").and_then(|v| v.as_str()) {
+                            if !ct.is_empty() {
+                                slot.kind = ct.to_string();
+                            }
+                        }
+                        if let Some(func) = tc.get("function") {
+                            if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                                slot.function.name.push_str(name);
+                            }
+                            if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                                slot.function.arguments.push_str(args);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let dt = t0.elapsed().as_secs_f64();
+    let final_tokens = if tokens > 0 { tokens } else { streamed_chunks };
+    let final_tps = tps.unwrap_or_else(|| if dt > 0.0 { final_tokens as f64 / dt } else { 0.0 });
+    let tool_calls: Vec<ToolCall> = tool_calls_acc
+        .into_iter()
+        .filter(|tc| !tc.function.name.is_empty())
+        .collect();
+    let full_text = if !reasoning.is_empty() {
+        format!("<think>\n{reasoning}\n</think>\n\n{content}")
+    } else {
+        content
+    };
+
+    Ok(CompletionOut {
+        full_text,
+        elapsed_s: dt,
+        tokens: final_tokens,
+        tps: final_tps,
         finish_reason,
         tool_calls,
     })

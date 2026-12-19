@@ -1,5 +1,5 @@
 use crate::prompt_ui::{ReadOutcome, SlashOption, read_interactive_line};
-use crate::solver::{Message, SolverConfig, chat_complete_with_tools};
+use crate::solver::{Message, SolverConfig, ToolCall, ToolFunctionCall, chat_complete_with_tools_stream};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
@@ -8,8 +8,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const MAX_TOOL_ROUNDS: usize = 4;
-const MAX_HISTORY_CHARS: usize = 20_000; // ~5.5k-6k tokens, safely inside ctx-size 8192
+const MAX_TOOL_ROUNDS: usize = 6;
+const MAX_HISTORY_CHARS: usize = 12_000; // ~3.2k-3.8k tokens, leaving >=4k tokens free inside ctx-size 8192 for long tool/HTML output
 const CONTEXT_REMINDER_INTERVAL: usize = 3; // ingatkan konteks awal tiap 3 giliran chat
 const MAX_INITIAL_CONTEXT_CHARS: usize = 240;
 
@@ -20,7 +20,8 @@ Aturan: (1) Jawab PADAT langsung ke inti (tanpa basa-basi). \
 (2) DILARANG LaTeX (`$...$`, `$$`, `\\boxed`, `\\frac`, `\\times`, `\\pmod`); pakai ASCII math (`*`, `/`, `^`). \
 (3) Soal hitungan: langkah singkat, cek satuan/substitusi balik/total agar hasil akurat. \
 (4) Kamu PUNYA tool sungguhan dan WAJIB memanggilnya (bukan sekadar menyebutnya di teks) untuk: hitungan aritmetika/kode -> `run_python`; baca file -> `read_file`; isi folder -> `list_dir`; fakta terkini dari internet -> `web_search`; ambil URL -> `fetch_url`. DILARANG menghitung aritmetika manual di kepala dan DILARANG menjawab tidak punya akses internet/file — panggil tool-nya. Jangan ulangi panggilan tool yang sama. \
-(5) Setiap pesan baru bisa punya permintaan berbeda walau temanya sama; JANGAN menyalin atau mengulang jawaban sebelumnya.";
+(5) Setiap pesan baru bisa punya permintaan berbeda walau temanya sama; JANGAN menyalin atau mengulang jawaban sebelumnya. \
+(6) Untuk script Python/HTML panjang: tulis RINGKAS (CSS minimal, tanpa komentar bertele-tele) atau pecah jadi 2 panggilan `run_python` (1: analisa & simpan JSON, 2: generate HTML dari JSON) agar argumen tool tidak terpotong.";
 
 #[derive(Debug, Clone, Deserialize)]
 struct ReplExemplar {
@@ -330,6 +331,7 @@ pub struct ReplState {
     pub models: Vec<String>,
     pub initial_context: Option<String>,
     pub history_trimmed: bool,
+    pub session_used_tools: bool,
     exemplars: Vec<ReplExemplar>,
 }
 
@@ -350,6 +352,7 @@ impl ReplState {
             ],
             initial_context: None,
             history_trimmed: false,
+            session_used_tools: false,
             exemplars: load_repl_exemplars(),
         }
     }
@@ -498,16 +501,40 @@ fn cmd_model(args: &str, state: &mut ReplState, _agent: &ureq::Agent) -> Result<
     }
 
     let clean = args.trim().to_lowercase().replace(' ', "");
-    let matched = state.models.iter().find(|m| {
-        let m_clean = m.to_lowercase().replace(' ', "");
-        if m_clean == clean {
-            return true;
-        }
-        let is_4b = (clean == "4b" || clean == "q4" || clean.contains("3.5-4b") || clean.contains("qwen-4b") || clean.ends_with("-4b"))
-            && !clean.contains("14b") && !clean.contains("24b");
-        let is_9b = clean == "9b" || clean.contains("3.5-9b") || clean.contains("qwen-9b") || clean.ends_with("-9b");
-        (is_4b && m_clean.contains("4b")) || (is_9b && m_clean.contains("9b"))
-    }).cloned();
+    // 1. Exact match first so `Qwen3.5-4B-Distill` never collides with `Qwen3.5-4B`
+    let matched = state
+        .models
+        .iter()
+        .find(|m| m.to_lowercase().replace(' ', "") == clean)
+        .or_else(|| {
+            // 2. Numeric index (1-based) from `/model` list
+            clean
+                .parse::<usize>()
+                .ok()
+                .and_then(|idx| idx.checked_sub(1).and_then(|i| state.models.get(i)))
+        })
+        .or_else(|| {
+            // 3. Specific shorthand aliases
+            if clean.contains("distill") {
+                state.models.iter().find(|m| m.to_lowercase().contains("distill"))
+            } else if (clean == "4b" || clean == "q4" || clean == "qwen3.5-4b" || clean == "qwen-4b")
+                && !clean.contains("14b")
+                && !clean.contains("24b")
+            {
+                state
+                    .models
+                    .iter()
+                    .find(|m| {
+                        let ml = m.to_lowercase();
+                        ml.contains("4b") && !ml.contains("distill")
+                    })
+            } else if clean == "9b" || clean == "qwen3.5-9b" || clean == "qwen-9b" {
+                state.models.iter().find(|m| m.to_lowercase().contains("9b"))
+            } else {
+                None
+            }
+        })
+        .cloned();
 
     let target_model = matched.unwrap_or_else(|| args.trim().to_string());
     state.cfg.model = target_model;
@@ -551,6 +578,7 @@ fn cmd_clear(_args: &str, state: &mut ReplState, _agent: &ureq::Agent) -> Result
     state.history.truncate(1); // Keep active mode system prompt at index 0
     state.initial_context = None;
     state.history_trimmed = false;
+    state.session_used_tools = false;
     Ok("Riwayat percakapan & konteks awal dibersihkan.".to_string())
 }
 
@@ -917,7 +945,7 @@ fn repl_tools_schema() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "run_python",
-                "description": "Jalankan kode Python di sandbox (timeout 5 detik) untuk verifikasi hitungan MTK/fisika atau uji kode.",
+                "description": "Jalankan kode Python RINGKAS (maks ~40 baris) di sandbox (timeout 5 detik) untuk verifikasi hitungan/data atau uji kode.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1453,7 +1481,13 @@ fn forced_tool_for_intent(input: &str) -> Option<&'static str> {
     if explicit_search {
         return Some("web_search");
     }
-    let explicit_file = t.contains("read_file") || t.contains("baca file");
+    let has_local_file_ext = [".csv", ".tsv", ".txt", ".md", ".json", ".toml", ".rs", ".py", ".log"]
+        .iter()
+        .any(|ext| t.contains(ext));
+    let explicit_file = t.contains("read_file")
+        || t.contains("baca file")
+        || (has_local_file_ext
+            && (t.contains("analisis") || t.contains("baca") || t.contains("cek") || t.contains("/")));
     if explicit_file {
         return Some("read_file");
     }
@@ -1471,9 +1505,186 @@ fn forced_tool_for_intent(input: &str) -> Option<&'static str> {
 }
 
 fn forced_tool_choice(input: &str) -> Option<serde_json::Value> {
-    forced_tool_for_intent(input).map(|name| {
-        serde_json::json!({"type": "function", "function": {"name": name}})
-    })
+    // llama-server (b12676) expects `tool_choice` as a string ("required" / "auto" / "none"),
+    // rejecting object-form tool_choice with type_error.302.
+    forced_tool_for_intent(input).map(|_| serde_json::Value::String("required".to_string()))
+}
+
+/// Lazy Tool Schema: kirim skema 5 tool (~500 token) hanya saat pesan mengarah ke
+/// file/folder, eksekusi Python/hitungan, laporan/HTML, atau pencarian web agar prompt eval (`pp`)
+/// pada chat biasa jauh lebih cepat.
+fn needs_tools_schema(input: &str) -> bool {
+    if forced_tool_for_intent(input).is_some() {
+        return true;
+    }
+    let t = input.to_lowercase();
+    const CUES: [&str; 48] = [
+        "read_file", "list_dir", "run_python", "web_search", "fetch_url",
+        "file", "folder", "direktori", "directory", "http://", "https://",
+        "internet", "berita", "terbaru", "wikipedia", "url",
+        "python", "jalankan", "eksekusi", "verifikasi", "hitung", "calculate",
+        "analisis", "analisa", "data",
+        "baca", "buat", "tulis", "simpan", "laporan", "dashboard", "html",
+        "jadwal", "catatan", "rapat", "cek", "lihat", "lanjut",
+        ".csv", ".tsv", ".txt", ".md", ".log", ".rs", ".py", ".json", ".toml", ".html",
+    ];
+    CUES.iter().any(|k| t.contains(k))
+}
+
+/// Fallback parser for Qwen3.5 XML tool calls when `llama-server` emits them in raw `content`:
+/// `<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`
+/// Supports both single-line and multi-line multi-tool blocks.
+fn parse_xml_tool_calls(text: &str) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    let mut rest = text;
+    let mut idx = 0usize;
+
+    while let Some(fn_start) = rest.find("<function=") {
+        let after_fn = &rest[fn_start + "<function=".len()..];
+        let Some(name_end) = after_fn.find('>') else {
+            break;
+        };
+        let fn_name = after_fn[..name_end].trim().to_string();
+        let body_start = &after_fn[name_end + 1..];
+        let Some(fn_close) = body_start.find("</function>") else {
+            break;
+        };
+        let fn_body = &body_start[..fn_close];
+
+        let mut params = serde_json::Map::new();
+        let mut p_rest = fn_body;
+        while let Some(p_start) = p_rest.find("<parameter=") {
+            let after_p = &p_rest[p_start + "<parameter=".len()..];
+            let Some(k_end) = after_p.find('>') else {
+                break;
+            };
+            let key = after_p[..k_end].trim().to_string();
+            let val_start = &after_p[k_end + 1..];
+            let Some(p_close) = val_start.find("</parameter>") else {
+                break;
+            };
+            let raw_val = &val_start[..p_close];
+            let val_trimmed = raw_val.trim_matches(|c| c == '\n' || c == '\r');
+            let val_clean = if key == "path" || key == "url" || key == "lang" || key == "query" {
+                val_trimmed.trim().to_string()
+            } else {
+                val_trimmed.to_string()
+            };
+            let json_val = if matches!(key.as_str(), "start_line" | "end_line") {
+                val_clean
+                    .trim()
+                    .parse::<i64>()
+                    .map(|n| serde_json::Value::Number(n.into()))
+                    .unwrap_or_else(|_| serde_json::Value::String(val_clean))
+            } else {
+                serde_json::Value::String(val_clean)
+            };
+            if !key.is_empty() {
+                params.insert(key, json_val);
+            }
+            p_rest = &val_start[p_close + "</parameter>".len()..];
+        }
+
+        if !fn_name.is_empty() {
+            idx += 1;
+            calls.push(ToolCall {
+                id: format!("xml_tc_{idx}"),
+                kind: "function".to_string(),
+                function: ToolFunctionCall {
+                    name: fn_name,
+                    arguments: serde_json::Value::Object(params).to_string(),
+                },
+            });
+        }
+        rest = &body_start[fn_close + "</function>".len()..];
+    }
+
+    calls
+}
+
+/// Remove any raw `<tool_call>...</tool_call>` or bare `<function=...>...</function>` blocks
+/// (including truncated trailing tags) so XML tool markup never leaks to the terminal.
+fn strip_xml_tool_calls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next_tc = rest.find("<tool_call>");
+        let next_fn = rest.find("<function=");
+        let start = match (next_tc, next_fn) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        if after.starts_with("<tool_call>") {
+            if let Some(end) = after.find("</tool_call>") {
+                rest = &after[end + "</tool_call>".len()..];
+            } else {
+                break; // truncated trailing <tool_call>
+            }
+        } else if let Some(end) = after.find("</function>") {
+            rest = &after[end + "</function>".len()..];
+        } else {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Live streaming filter that immediately emits normal text with zero lag,
+/// but suppresses stdout the moment `<tool_call>` or `<function=` appears
+/// (even when split across SSE token chunks).
+struct StreamGuard {
+    pending: String,
+    suppressed: bool,
+}
+
+impl StreamGuard {
+    fn new() -> Self {
+        Self {
+            pending: String::new(),
+            suppressed: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &str) -> String {
+        if self.suppressed {
+            return String::new();
+        }
+        self.pending.push_str(chunk);
+        const TAGS: [&str; 2] = ["<tool_call>", "<function="];
+        if let Some(pos) = TAGS.iter().filter_map(|t| self.pending.find(t)).min() {
+            let safe = self.pending[..pos].to_string();
+            self.pending.clear();
+            self.suppressed = true;
+            return safe;
+        }
+        // Hold back only a possible partial prefix of `<tool_call>` or `<function=` starting at the last `<`
+        if let Some(lt) = self.pending.rfind('<') {
+            let tail = &self.pending[lt..];
+            let could_match = TAGS.iter().any(|t| t.starts_with(tail));
+            if could_match {
+                let safe = self.pending[..lt].to_string();
+                let keep = tail.to_string();
+                self.pending = keep;
+                return safe;
+            }
+        }
+        std::mem::take(&mut self.pending)
+    }
+
+    fn finish(&mut self) -> String {
+        if self.suppressed {
+            self.pending.clear();
+            return String::new();
+        }
+        std::mem::take(&mut self.pending)
+    }
 }
 
 fn handle_chat_turn(input: &str, state: &mut ReplState, agent: &ureq::Agent) {
@@ -1507,56 +1718,80 @@ fn handle_chat_turn(input: &str, state: &mut ReplState, agent: &ureq::Agent) {
         state.initial_context.as_deref(),
         remind_context,
     );
-    let tools = repl_tools_schema();
+    let use_tools = state.session_used_tools || needs_tools_schema(input);
+    let tools = if use_tools { Some(repl_tools_schema()) } else { None };
 
-    let (tx, rx) = std::sync::mpsc::channel();
     let no_color = state.no_color;
     let agent_name = state.agent_name.clone();
     let model_name = state.cfg.model.clone();
-    let spinner_handle = std::thread::spawn(move || {
-        use std::io::Write;
-        let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        let t0 = Instant::now();
-        let mut idx = 0;
-        while rx.try_recv().is_err() {
-            let elapsed = t0.elapsed().as_secs_f32();
-            if no_color {
-                eprint!("\r{} sedang berpikir [{}]... ({:.1}s)\x1b[K", agent_name, model_name, elapsed);
-            } else {
-                eprint!(
-                    "\r\x1b[1;36m{}\x1b[0m \x1b[1m{}\x1b[0m \x1b[2msedang berpikir [{}]... ({:.1}s)\x1b[0m\x1b[K",
-                    frames[idx % frames.len()],
-                    agent_name,
-                    model_name,
-                    elapsed
-                );
+
+    let spawn_spinner = |label: String| -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ag = agent_name.clone();
+        let md = model_name.clone();
+        let handle = std::thread::spawn(move || {
+            use std::io::Write;
+            let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let t0 = Instant::now();
+            let mut idx = 0;
+            while rx.try_recv().is_err() {
+                let elapsed = t0.elapsed().as_secs_f32();
+                if no_color {
+                    eprint!("\r{} {} [{}]... ({:.1}s)\x1b[K", ag, label, md, elapsed);
+                } else {
+                    eprint!(
+                        "\r\x1b[1;36m{}\x1b[0m \x1b[1m{}\x1b[0m \x1b[2m{} [{}]... ({:.1}s)\x1b[0m\x1b[K",
+                        frames[idx % frames.len()],
+                        ag,
+                        label,
+                        md,
+                        elapsed
+                    );
+                }
+                let _ = std::io::stderr().flush();
+                std::thread::sleep(Duration::from_millis(80));
+                idx += 1;
             }
+            eprint!("\r\x1b[2K");
             let _ = std::io::stderr().flush();
-            std::thread::sleep(Duration::from_millis(80));
-            idx += 1;
+        });
+        (tx, handle)
+    };
+
+    let print_tool_line = |line: &str| {
+        if no_color {
+            println!("  {line}");
+        } else {
+            println!("  \x1b[2;36m{line}\x1b[0m");
         }
-        eprint!("\r\x1b[2K");
-        let _ = std::io::stderr().flush();
-    });
+    };
 
     let mut seen_calls: HashSet<(String, String)> = HashSet::new();
-    let mut tool_logs: Vec<String> = Vec::new();
     let mut total_tokens: u64 = 0;
     let mut total_elapsed: f64 = 0.0;
     let mut last_tps: f64 = 0.0;
     let mut final_res: Result<String, String> = Err("Tidak ada respons dari LLM".to_string());
+    let mut already_streamed = false;
 
     for round in 0..=MAX_TOOL_ROUNDS {
-        let allow_tools = round < MAX_TOOL_ROUNDS;
-        let tools_arg = if allow_tools { Some(&tools) } else { None };
-        // Paksa tool di ronde pertama saja bila intent user eksplisit menyebutnya.
-        // Ronde berikutnya bebas: model cukup membaca hasil tool dan menjawab.
+        let allow_tools = use_tools && round < MAX_TOOL_ROUNDS;
+        let tools_arg = if allow_tools { tools.as_ref() } else { None };
         let forced = if round == 0 && allow_tools {
             forced_tool_choice(input)
         } else {
             None
         };
-        let completion = match chat_complete_with_tools(
+
+        let mut spinner: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)> =
+            Some(spawn_spinner(if round == 0 {
+                "sedang berpikir".to_string()
+            } else {
+                format!("memproses hasil tool (ronde {})", round + 1)
+            }));
+        let mut streamed_this_round = false;
+        let mut guard = StreamGuard::new();
+
+        let first_try = chat_complete_with_tools_stream(
             agent,
             &state.cfg,
             &turn_messages,
@@ -1564,12 +1799,114 @@ fn handle_chat_turn(input: &str, state: &mut ReplState, agent: &ureq::Agent) {
             enable_thinking,
             tools_arg,
             forced.as_ref(),
-        ) {
+            |chunk: &str| {
+                let emit = guard.push(chunk);
+                if emit.is_empty() {
+                    return;
+                }
+                use std::io::Write;
+                if let Some((tx, h)) = spinner.take() {
+                    let _ = tx.send(());
+                    let _ = h.join();
+                }
+                if !streamed_this_round {
+                    println!();
+                    streamed_this_round = true;
+                }
+                print!("{emit}");
+                let _ = std::io::stdout().flush();
+            },
+        );
+        let completion = match first_try {
             Ok(out) => Ok(out),
+            Err(e) if e.contains("Failed to parse tool call arguments") || e.contains("HTTP 500") => {
+                if let Some((tx, h)) = spinner.take() {
+                    let _ = tx.send(());
+                    let _ = h.join();
+                }
+                print_tool_line("[anti-loop] argumen tool terpotong (HTTP 500 / ctx penuh) -> retry lebih ringkas");
+                trim_history_to_budget(&mut turn_messages, MAX_HISTORY_CHARS);
+                turn_messages.push(Message::text(
+                    "user",
+                    "[Sistem: panggilan tool sebelumnya terpotong karena terlalu panjang atau mendekati batas ctx 8192. Kerjakan SATU langkah saja dulu dengan kode Python SANGAT RINGKAS (maks 35 baris, CSS minimalis, tanpa komentar panjang).]",
+                ));
+                guard = StreamGuard::new();
+                spinner = Some(spawn_spinner("retry lebih ringkas".to_string()));
+                let retry1 = chat_complete_with_tools_stream(
+                    agent,
+                    &state.cfg,
+                    &turn_messages,
+                    chat_temp,
+                    false,
+                    tools_arg,
+                    None,
+                    |chunk: &str| {
+                        let emit = guard.push(chunk);
+                        if emit.is_empty() {
+                            return;
+                        }
+                        use std::io::Write;
+                        if let Some((tx, h)) = spinner.take() {
+                            let _ = tx.send(());
+                            let _ = h.join();
+                        }
+                        if !streamed_this_round {
+                            println!();
+                            streamed_this_round = true;
+                        }
+                        print!("{emit}");
+                        let _ = std::io::stdout().flush();
+                    },
+                );
+                match retry1 {
+                    Ok(out) => Ok(out),
+                    Err(e2) if e2.contains("Failed to parse tool call arguments") || e2.contains("HTTP 500") => {
+                        if let Some((tx, h)) = spinner.take() {
+                            let _ = tx.send(());
+                            let _ = h.join();
+                        }
+                        print_tool_line("[anti-loop] retry tool tetap terpotong -> lanjut jawaban langsung tanpa tool");
+                        guard = StreamGuard::new();
+                        spinner = Some(spawn_spinner("menyusun jawaban ringkas".to_string()));
+                        chat_complete_with_tools_stream(
+                            agent,
+                            &state.cfg,
+                            &turn_messages,
+                            chat_temp,
+                            false,
+                            None,
+                            None,
+                            |chunk: &str| {
+                                let emit = guard.push(chunk);
+                                if emit.is_empty() {
+                                    return;
+                                }
+                                use std::io::Write;
+                                if let Some((tx, h)) = spinner.take() {
+                                    let _ = tx.send(());
+                                    let _ = h.join();
+                                }
+                                if !streamed_this_round {
+                                    println!();
+                                    streamed_this_round = true;
+                                }
+                                print!("{emit}");
+                                let _ = std::io::stdout().flush();
+                            },
+                        )
+                    }
+                    Err(e2) => Err(e2),
+                }
+            }
             Err(_e) if forced.is_some() => {
-                // Server menolak tool_choice (format lama?) -> coba sekali tanpa paksa.
-                tool_logs.push("[tool] tool_choice ditolak server, retry tanpa paksa".to_string());
-                chat_complete_with_tools(
+                if let Some((tx, h)) = spinner.take() {
+                    let _ = tx.send(());
+                    let _ = h.join();
+                }
+                print_tool_line("[tool] tool_choice ditolak server, retry tanpa paksa");
+                guard = StreamGuard::new();
+                spinner = Some(spawn_spinner("sedang berpikir".to_string()));
+                chat_complete_with_tools_stream(
                     agent,
                     &state.cfg,
                     &turn_messages,
@@ -1577,25 +1914,151 @@ fn handle_chat_turn(input: &str, state: &mut ReplState, agent: &ureq::Agent) {
                     enable_thinking,
                     tools_arg,
                     None,
+                    |chunk: &str| {
+                        let emit = guard.push(chunk);
+                        if emit.is_empty() {
+                            return;
+                        }
+                        use std::io::Write;
+                        if let Some((tx, h)) = spinner.take() {
+                            let _ = tx.send(());
+                            let _ = h.join();
+                        }
+                        if !streamed_this_round {
+                            println!();
+                            streamed_this_round = true;
+                        }
+                        print!("{emit}");
+                        let _ = std::io::stdout().flush();
+                    },
                 )
             }
             Err(e) => Err(e),
         };
+
+        let tail_emit = guard.finish();
+        if !tail_emit.is_empty() {
+            use std::io::Write;
+            if let Some((tx, h)) = spinner.take() {
+                let _ = tx.send(());
+                let _ = h.join();
+            }
+            if !streamed_this_round {
+                println!();
+                streamed_this_round = true;
+            }
+            print!("{tail_emit}");
+            let _ = std::io::stdout().flush();
+        }
+        if let Some((tx, h)) = spinner.take() {
+            let _ = tx.send(());
+            let _ = h.join();
+        }
+        if streamed_this_round {
+            println!();
+        }
+
         match completion {
             Ok(out) => {
                 total_tokens += out.tokens;
                 total_elapsed += out.elapsed_s;
                 last_tps = out.tps;
 
-                if out.tool_calls.is_empty() || !allow_tools {
-                    let mut clean = if !find_raw_latex_tokens(&out.full_text).is_empty() {
-                        sanitize_latex_prose(&out.full_text)
+                // Fallback XML tool-call recovery if llama-server leaked `<tool_call><function=...>` in content
+                let mut effective_tool_calls = out.tool_calls;
+                if effective_tool_calls.is_empty()
+                    && allow_tools
+                    && (out.full_text.contains("<tool_call>") || out.full_text.contains("<function="))
+                {
+                    let parsed = parse_xml_tool_calls(&out.full_text);
+                    if !parsed.is_empty() {
+                        print_tool_line(&format!(
+                            "[tool-fallback] menangkap {} panggilan <tool_call> XML",
+                            parsed.len()
+                        ));
+                        effective_tool_calls = parsed;
+                    }
+                }
+
+                if effective_tool_calls.is_empty() || !allow_tools {
+                    let raw_clean = strip_xml_tool_calls(&out.full_text);
+                    let mut clean = if !find_raw_latex_tokens(&raw_clean).is_empty() {
+                        sanitize_latex_prose(&raw_clean)
                     } else {
-                        out.full_text
+                        raw_clean
                     };
                     clean = trim_repetition_loop(&clean);
+                    already_streamed = streamed_this_round && !guard.suppressed;
+
+                    // If final round only emitted raw `<tool_call>` (empty after stripping), force one clean text summary
+                    if clean.trim().is_empty() && (out.full_text.contains("<tool_call>") || out.full_text.contains("<function=")) {
+                        print_tool_line("[anti-loop] menyusun ringkasan akhir tanpa tag <tool_call>");
+                        turn_messages.push(Message::text(
+                            "user",
+                            "[Sistem: semua ronde tool selesai. Berikan ringkasan hasil akhir dalam teks biasa yang rapi; DILARANG menulis tag <tool_call> atau <function=>.]",
+                        ));
+                        let mut sum_spin = Some(spawn_spinner("menyusun ringkasan akhir".to_string()));
+                        let mut sum_guard = StreamGuard::new();
+                        let mut sum_streamed = false;
+                        let sum_res = chat_complete_with_tools_stream(
+                            agent,
+                            &state.cfg,
+                            &turn_messages,
+                            chat_temp,
+                            false,
+                            None,
+                            None,
+                            |chunk: &str| {
+                                let emit = sum_guard.push(chunk);
+                                if emit.is_empty() {
+                                    return;
+                                }
+                                use std::io::Write;
+                                if let Some((tx, h)) = sum_spin.take() {
+                                    let _ = tx.send(());
+                                    let _ = h.join();
+                                }
+                                if !sum_streamed {
+                                    println!();
+                                    sum_streamed = true;
+                                }
+                                print!("{emit}");
+                                let _ = std::io::stdout().flush();
+                            },
+                        );
+                        let sum_tail = sum_guard.finish();
+                        if !sum_tail.is_empty() {
+                            use std::io::Write;
+                            if let Some((tx, h)) = sum_spin.take() {
+                                let _ = tx.send(());
+                                let _ = h.join();
+                            }
+                            if !sum_streamed {
+                                println!();
+                                sum_streamed = true;
+                            }
+                            print!("{sum_tail}");
+                            let _ = std::io::stdout().flush();
+                        }
+                        if let Some((tx, h)) = sum_spin.take() {
+                            let _ = tx.send(());
+                            let _ = h.join();
+                        }
+                        if sum_streamed {
+                            println!();
+                        }
+                        if let Ok(out_sum) = sum_res {
+                            total_tokens += out_sum.tokens;
+                            total_elapsed += out_sum.elapsed_s;
+                            last_tps = out_sum.tps;
+                            let sc = strip_xml_tool_calls(&out_sum.full_text);
+                            clean = trim_repetition_loop(&sanitize_latex_prose(&sc));
+                            already_streamed = sum_streamed && !sum_guard.suppressed;
+                        }
+                    }
+
                     if is_near_duplicate_reply(&clean, &state.history) {
-                        tool_logs.push("[anti-loop] jawaban duplikat lintas-chat terdeteksi -> regenerasi dengan pengingat konteks".to_string());
+                        print_tool_line("[anti-loop] jawaban duplikat lintas-chat terdeteksi -> regenerasi dengan pengingat konteks");
                         if let Some(last_user) = turn_messages.iter_mut().rev().find(|m| m.role == "user") {
                             let ctx_note = state
                                 .initial_context
@@ -1607,7 +2070,22 @@ fn handle_chat_turn(input: &str, state: &mut ReplState, agent: &ureq::Agent) {
                             ));
                         }
                         let retry_temp = (chat_temp + 0.35).min(0.65);
-                        if let Ok(out_retry) = chat_complete_with_tools(
+                        let mut retry_spin = Some(spawn_spinner("regenerasi jawaban baru".to_string()));
+                        let mut retry_streamed = false;
+                        let mut on_retry_delta = |chunk: &str| {
+                            use std::io::Write;
+                            if let Some((tx, h)) = retry_spin.take() {
+                                let _ = tx.send(());
+                                let _ = h.join();
+                            }
+                            if !retry_streamed {
+                                println!();
+                                retry_streamed = true;
+                            }
+                            print!("{chunk}");
+                            let _ = std::io::stdout().flush();
+                        };
+                        let retry_res = chat_complete_with_tools_stream(
                             agent,
                             &state.cfg,
                             &turn_messages,
@@ -1615,18 +2093,27 @@ fn handle_chat_turn(input: &str, state: &mut ReplState, agent: &ureq::Agent) {
                             false,
                             None,
                             None,
-                        ) {
+                            &mut on_retry_delta,
+                        );
+                        if let Some((tx, h)) = retry_spin.take() {
+                            let _ = tx.send(());
+                            let _ = h.join();
+                        }
+                        if retry_streamed {
+                            println!();
+                        }
+                        if let Ok(out_retry) = retry_res {
                             total_tokens += out_retry.tokens;
                             total_elapsed += out_retry.elapsed_s;
                             last_tps = out_retry.tps;
-                            let mut retry_clean = if !find_raw_latex_tokens(&out_retry.full_text).is_empty() {
-                                sanitize_latex_prose(&out_retry.full_text)
-                            } else {
-                                out_retry.full_text
-                            };
+                            let mut retry_clean = strip_xml_tool_calls(&out_retry.full_text);
+                            if !find_raw_latex_tokens(&retry_clean).is_empty() {
+                                retry_clean = sanitize_latex_prose(&retry_clean);
+                            }
                             retry_clean = trim_repetition_loop(&retry_clean);
                             if !retry_clean.trim().is_empty() {
                                 clean = retry_clean;
+                                already_streamed = retry_streamed;
                             }
                         }
                     }
@@ -1634,23 +2121,26 @@ fn handle_chat_turn(input: &str, state: &mut ReplState, agent: &ureq::Agent) {
                     break;
                 }
 
+                // Mark session as tool-active so follow-up turns (Chat 2+) keep tools enabled
+                state.session_used_tools = true;
+
                 // Append assistant tool-call message. Content dikosongkan: full_text
-                // berisi <think>...</think> yang membuat template server bingung di
-                // ronde berikutnya (terbukti dari probe API mentah).
+                // berisi <think>...</think> atau <tool_call> yang membuat template server bingung di
+                // ronde berikutnya.
                 turn_messages.push(Message {
                     role: "assistant".to_string(),
                     content: String::new(),
-                    tool_calls: Some(out.tool_calls.clone()),
+                    tool_calls: Some(effective_tool_calls.clone()),
                     tool_call_id: None,
                 });
 
                 let mut duplicate_hit = false;
-                for tc in &out.tool_calls {
+                for tc in &effective_tool_calls {
                     let norm_args = tc.function.arguments.trim().to_string();
                     let sig = (tc.function.name.clone(), norm_args.clone());
                     let tool_output = if !seen_calls.insert(sig) {
                         duplicate_hit = true;
-                        tool_logs.push(format!("[anti-loop] {} dipanggil berulang -> dihentikan", tc.function.name));
+                        print_tool_line(&format!("[anti-loop] {} dipanggil berulang -> dihentikan", tc.function.name));
                         "Error (anti-loop): tool dan argumen yang sama sudah dipanggil sebelumnya. Langsung berikan jawaban final kepada pengguna.".to_string()
                     } else {
                         let res = execute_repl_tool(
@@ -1660,7 +2150,7 @@ fn handle_chat_turn(input: &str, state: &mut ReplState, agent: &ureq::Agent) {
                             state.cfg.test_timeout_s,
                         );
                         let preview: String = res.lines().next().unwrap_or("").chars().take(60).collect();
-                        tool_logs.push(format!("[tool] {} -> {}", tc.function.name, preview));
+                        print_tool_line(&format!("[tool] {} -> {}", tc.function.name, preview));
                         res
                     };
                     turn_messages.push(Message {
@@ -1672,8 +2162,39 @@ fn handle_chat_turn(input: &str, state: &mut ReplState, agent: &ureq::Agent) {
                 }
 
                 if duplicate_hit {
-                    // Force final answer without tools on next iteration
-                    match chat_complete_with_tools(agent, &state.cfg, &turn_messages, chat_temp, false, None, None) {
+                    let mut fin_spin = Some(spawn_spinner("menyusun jawaban akhir".to_string()));
+                    let mut fin_streamed = false;
+                    let mut on_fin_delta = |chunk: &str| {
+                        use std::io::Write;
+                        if let Some((tx, h)) = fin_spin.take() {
+                            let _ = tx.send(());
+                            let _ = h.join();
+                        }
+                        if !fin_streamed {
+                            println!();
+                            fin_streamed = true;
+                        }
+                        print!("{chunk}");
+                        let _ = std::io::stdout().flush();
+                    };
+                    let fin_res = chat_complete_with_tools_stream(
+                        agent,
+                        &state.cfg,
+                        &turn_messages,
+                        chat_temp,
+                        false,
+                        None,
+                        None,
+                        &mut on_fin_delta,
+                    );
+                    if let Some((tx, h)) = fin_spin.take() {
+                        let _ = tx.send(());
+                        let _ = h.join();
+                    }
+                    if fin_streamed {
+                        println!();
+                    }
+                    match fin_res {
                         Ok(out2) => {
                             total_tokens += out2.tokens;
                             total_elapsed += out2.elapsed_s;
@@ -1684,6 +2205,7 @@ fn handle_chat_turn(input: &str, state: &mut ReplState, agent: &ureq::Agent) {
                                 out2.full_text
                             };
                             clean = trim_repetition_loop(&clean);
+                            already_streamed = fin_streamed;
                             final_res = Ok(clean);
                         }
                         Err(e) => final_res = Err(e),
@@ -1698,20 +2220,11 @@ fn handle_chat_turn(input: &str, state: &mut ReplState, agent: &ureq::Agent) {
         }
     }
 
-    let _ = tx.send(());
-    let _ = spinner_handle.join();
-
-    for line in &tool_logs {
-        if state.no_color {
-            println!("  {line}");
-        } else {
-            println!("  \x1b[2;36m{line}\x1b[0m");
-        }
-    }
-
     match final_res {
         Ok(text) => {
-            println!("\n{}", text.trim());
+            if !already_streamed {
+                println!("\n{}", text.trim());
+            }
             if state.no_color {
                 println!(
                     "[{} tok | {:.2} t/s | {:.1}s]\n",
@@ -1845,6 +2358,15 @@ mod tests {
         let (_, m4b) = dispatch_slash("/model 4b", &mut st, &agent, &cmds);
         assert!(m4b.contains("Qwen3.5-4B"));
         assert_eq!(st.cfg.model, "Qwen3.5-4B");
+
+        // Regression test: /model Qwen3.5-4B-Distill must NOT fall back to Qwen3.5-4B
+        let (_, mdst) = dispatch_slash("/model Qwen3.5-4B-Distill", &mut st, &agent, &cmds);
+        assert!(mdst.contains("Qwen3.5-4B-Distill"));
+        assert_eq!(st.cfg.model, "Qwen3.5-4B-Distill");
+
+        let (_, mdst2) = dispatch_slash("/model distill", &mut st, &agent, &cmds);
+        assert!(mdst2.contains("Qwen3.5-4B-Distill"));
+        assert_eq!(st.cfg.model, "Qwen3.5-4B-Distill");
 
         // /model with explicit name
         let (_, m_out) = dispatch_slash("/model Qwen3.5-14B", &mut st, &agent, &cmds);
@@ -2143,10 +2665,76 @@ mod tests {
         // "hitung" tanpa angka panjang bukan aritmetika yang butuh run_python
         assert_eq!(forced_tool_for_intent("Hitung berapa jumlah provinsi di Indonesia"), None);
 
-        // tool_choice JSON berbentuk OpenAI function forcing
+        // tool_choice string ("required") compatible with llama-server b12676
         let tc = forced_tool_choice("Hitung 12345 + 67890 pakai run_python").unwrap();
-        assert_eq!(tc["type"], "function");
-        assert_eq!(tc["function"]["name"], "run_python");
+        assert_eq!(tc, "required");
         assert!(forced_tool_choice("Halo").is_none());
+
+        // Lazy tool schema skips plain chat (~500 tokens saved) and activates on tool cues
+        assert!(!needs_tools_schema("Halo, apa kabar?"));
+        assert!(!needs_tools_schema("Jelaskan perbedaan KV Cache f16 dan q8_0"));
+        assert!(!needs_tools_schema("Apa itu ownership di Rust?"));
+        assert!(needs_tools_schema("Cek isi folder proyek ini"));
+        assert!(needs_tools_schema("Baca Cargo.toml dan jelaskan"));
+        assert!(needs_tools_schema("Hitung 987654 * 123456"));
+        assert!(needs_tools_schema("Cari berita terbaru soal Qwen"));
+        assert!(needs_tools_schema("Analisis keuangan_pribadi_maret.csv"));
+        assert!(needs_tools_schema("Lanjutkan buat dashboard laporan html dari jadwal rapat"));
+        assert_eq!(
+            forced_tool_for_intent("Analisis /home/hengkerprotzy/Documents/demo_ai_offline/keuangan_pribadi_maret.csv"),
+            Some("read_file")
+        );
+    }
+
+    #[test]
+    fn xml_tool_call_fallback_parser_and_stream_guard_prevent_leaks() {
+        // Kasus A: single run_python with HTML/quotes inside <tool_call>
+        let case_a = r#"<tool_call><function=run_python><parameter=code>
+html = "<h1>Laporan</h1>"
+print(len(html))
+</parameter></function></tool_call>"#;
+        let parsed_a = parse_xml_tool_calls(case_a);
+        assert_eq!(parsed_a.len(), 1);
+        assert_eq!(parsed_a[0].function.name, "run_python");
+        let args_a: serde_json::Value = serde_json::from_str(&parsed_a[0].function.arguments).unwrap();
+        assert!(args_a["code"].as_str().unwrap().contains("<h1>Laporan</h1>"));
+        assert_eq!(strip_xml_tool_calls(case_a), "");
+
+        // Kasus B: multi-tool read_file (jadwal.json + catatan_rapat.txt)
+        let case_b = r#"<tool_call>
+<function=read_file>
+<parameter=path>
+/home/hengkerprotzy/Documents/demo_laporan_harian/jadwal.json
+</parameter>
+</function>
+</tool_call>
+<tool_call>
+<function=read_file>
+<parameter=path>
+/home/hengkerprotzy/Documents/demo_laporan_harian/catatan_rapat.txt
+</parameter>
+</function>
+</tool_call>"#;
+        let parsed_b = parse_xml_tool_calls(case_b);
+        assert_eq!(parsed_b.len(), 2);
+        assert_eq!(parsed_b[0].function.name, "read_file");
+        assert_eq!(parsed_b[1].function.name, "read_file");
+        let a0: serde_json::Value = serde_json::from_str(&parsed_b[0].function.arguments).unwrap();
+        let a1: serde_json::Value = serde_json::from_str(&parsed_b[1].function.arguments).unwrap();
+        assert_eq!(a0["path"], "/home/hengkerprotzy/Documents/demo_laporan_harian/jadwal.json");
+        assert_eq!(a1["path"], "/home/hengkerprotzy/Documents/demo_laporan_harian/catatan_rapat.txt");
+
+        // Truncated trailing <tool_call> must also be stripped cleanly
+        assert_eq!(strip_xml_tool_calls("Ringkasan selesai.\n<tool_call><function=run_python>"), "Ringkasan selesai.");
+
+        // StreamGuard: passes normal `<` comparison, suppresses split `<tool_call>` chunks
+        let mut g = StreamGuard::new();
+        let mut emitted = String::new();
+        for ch in ["Hasil: a < b.\n", "Lanjut ", "<tool", "_call>", "<function=read_file>", "</tool_call>"] {
+            emitted.push_str(&g.push(ch));
+        }
+        emitted.push_str(&g.finish());
+        assert_eq!(emitted, "Hasil: a < b.\nLanjut ");
+        assert!(g.suppressed);
     }
 }

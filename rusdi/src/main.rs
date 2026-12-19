@@ -94,7 +94,7 @@ fn parse_args() -> Result<CliArgs, String> {
         self_check: false,
         no_color: env::var_os("NO_COLOR").is_some(),
         temperature: 0.15,
-        max_tokens: 1024,
+        max_tokens: 3584,
         out_path: None,
     };
 
